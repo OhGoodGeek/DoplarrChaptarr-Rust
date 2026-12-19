@@ -71,15 +71,17 @@ async fn main() -> Result<()> {
             bail!("Invalid requester");
         }
 
-        let details = backend.additional_details(&*item).await
+        backend.additional_details(&*item).await
             .map_err(|_| anyhow::anyhow!("Request preparation refused"))?;
 
-        backend.request(details, item, requester_id).await
+        let receipt = backend.request_with_receipt(item).await
             .map_err(|_| anyhow::anyhow!("Request not confirmed"))?;
 
         println!("{}", serde_json::json!({
             "scope": args[1],
             "state": "submitted",
+            "local_book_id": receipt["local_book_id"],
+            "command_id": receipt["command_id"],
         }));
 
         return Ok(());

@@ -1394,246 +1394,7 @@ impl MediaBackend for Chaptarr {
         media: Box<dyn MediaItem>,
         _requester_discord_id: u64,
     ) -> Result<()> {
-        let item = *media
-            .into_any()
-            .downcast::<ChaptarrItem>()
-            .map_err(|_| anyhow::anyhow!("Invalid media type for Chaptarr"))?;
-        validate_item(&item)?;
-
-        let author_key = format!("{}:{}", self.base_url, item.book.author.foreign_author_id);
-        let work_lock = {
-            let mut in_flight = mutation_locks().lock().await;
-            in_flight.retain(|_, lock| lock.strong_count() > 0);
-            if let Some(lock) = in_flight.get(&author_key).and_then(Weak::upgrade) {
-                lock
-            } else {
-                let lock = Arc::new(Mutex::new(()));
-                in_flight.insert(author_key, Arc::downgrade(&lock));
-                lock
-            }
-        };
-        let _request_guard = work_lock.lock().await;
-
-        // Re-read inside the per-work lock. Two simultaneous Discord clicks for
-        // the same work+format cannot both pass this idempotency boundary. The
-        // state check spans every matching local row, so an available or
-        // in-flight duplicate pocket also stops a second request.
-        let located = self.locate_existing(&item).await?;
-        let mut author = located.author;
-        let mut book = located.book;
-        let mut server_resolved = located.server_associated;
-        if server_resolved && let Some(row) = &book {
-            let state = self.request_state_for_row(row).await?;
-            self.refuse_unless_missing(state, &item.book.title)?;
-        }
-        let state = self.request_state_across(&located.rows, &item).await?;
-        self.refuse_unless_missing(state, &item.book.title)?;
-
-        let mut author_added = false;
-        // The `POST /book` 201 echo is the canonical row the server created
-        // or deduped to. It is the only reliable link to the local row when
-        // the hosted metadata service maps the lookup's work id to a
-        // different canonical id at import (observed live on 0.9.936: lookup
-        // gr:4836639 became local gr:100243626 with no shared sidecar), so
-        // the echoed id is captured on every add path.
-        let mut echoed_book_id = None;
-        if author.is_none() {
-            match self
-                .add_book(&item.book.title, &self.new_author_body(&item))
-                .await?
-            {
-                AddOutcome::Added(response) => {
-                    echoed_book_id = positive_id(response.get("id"));
-                    if let Some(author_id) = positive_id(response.get("authorId"))
-                        .or_else(|| positive_id(response.pointer("/author/id")))
-                    {
-                        author = Some(self.get(&format!("/author/{author_id}"), &[]).await?);
-                    } else {
-                        // Some Chaptarr builds acknowledge the add without
-                        // echoing the local author ID. Re-resolve the stable
-                        // external identity instead of treating a response
-                        // shape as authoritative.
-                        author = self.find_author(&item).await?;
-                    }
-                }
-                AddOutcome::UnresolvedConflict => {
-                    // The conflicted add still imported the catalog; pick the
-                    // author back up and resolve the rows by identity.
-                    author = self.find_author(&item).await?;
-                }
-            }
-            author_added = true;
-        }
-
-        let mut author_id = author
-            .as_ref()
-            .and_then(|a| positive_id(a.get("id")))
-            .context("Chaptarr could not resolve the requested author")?;
-        // A brand-new author's monitor flags are rewritten once by the scan
-        // handler while addOptions is still set, and a retry can land while
-        // that original import is still running - so no write ever precedes
-        // the latch. A long-settled author passes on the first look.
-        self.wait_for_catalog_settle(author_id, &item.book.author.author_name)
-            .await?;
-        if !author_added {
-            let refreshed = self.locate_existing(&item).await?;
-            if let Some(refreshed_author) = refreshed.author {
-                author_id = positive_id(refreshed_author.get("id"))
-                    .context("Chaptarr could not re-resolve the requested author")?;
-                author = Some(refreshed_author);
-            }
-            book = refreshed.book;
-            server_resolved = refreshed.server_associated;
-            if server_resolved && let Some(row) = &book {
-                let state = self.request_state_for_row(row).await?;
-                self.refuse_unless_missing(state, &item.book.title)?;
-            }
-            let state = self.request_state_across(&refreshed.rows, &item).await?;
-            self.refuse_unless_missing(state, &item.book.title)?;
-            if book.is_none() {
-                let local_author = author
-                    .as_ref()
-                    .context("Chaptarr could not resolve the requested author")?;
-                let body = self.existing_author_book_body(&item, local_author)?;
-                if let AddOutcome::Added(response) = self.add_book(&item.book.title, &body).await? {
-                    echoed_book_id = positive_id(response.get("id"));
-                }
-                // Adding one work can queue metadata commands of its own;
-                // wait until they are quiet before monitoring anything.
-                self.wait_for_catalog_settle(author_id, &item.book.author.author_name)
-                    .await?;
-            }
-        }
-        if book.is_none()
-            && let Some(echoed_id) = echoed_book_id
-        {
-            match self.get_book(echoed_id).await {
-                Ok(row) if local_row_matches_format(&row, self.format) => {
-                    if !local_row_matches_item(&row, self.format, &item.book) {
-                        // The identity-drift hazard, observed rather than
-                        // fatal here: the server resolved the work itself.
-                        warn!(
-                            echoed_id,
-                            lookup_id = %item.book.foreign_book_id,
-                            local_id = %string_at(&row, "foreignBookId"),
-                            "Chaptarr normalized the requested work to a different canonical identity"
-                        );
-                    }
-                    // `POST /book` dedupes repeat adds to the canonical row,
-                    // so an id-drifted re-request lands here with the
-                    // original row: apply the same already-requested gate as
-                    // the pre-add check.
-                    let state = self.request_state_for_row(&row).await?;
-                    self.refuse_unless_missing(state, &item.book.title)?;
-                    book = Some(row);
-                    server_resolved = true;
-                }
-                Ok(_) => {
-                    warn!(
-                        echoed_id,
-                        "Chaptarr's add echo resolved to a different format; falling back to identity matching"
-                    );
-                }
-                Err(error) => {
-                    warn!(echoed_id, %error, "Could not re-read the added Chaptarr book row");
-                }
-            }
-        }
-        if book.is_none() {
-            book = self.poll_target(author_id, &item.book).await?;
-        }
-        let book = book.ok_or_else(|| {
-            UserFacingError(format!(
-                "Chaptarr could not resolve this {} to a safe local book row. Try refreshing the author in Chaptarr.",
-                format_name(self.format)
-            ))
-        })?;
-        if !server_resolved && !local_row_matches_item(&book, self.format, &item.book) {
-            bail!(UserFacingError(
-                "Chaptarr resolved a different work, so nothing was monitored or searched.".into()
-            ));
-        }
-
-        // Re-resolve edition-aware: duplicate import pockets are deduped by
-        // which row carries usable requested-format editions, and the edition
-        // to monitor is chosen from `/edition` data (`/book` responses never
-        // carry an editions key and must never be trusted for this). A
-        // server-resolved row skips pocket re-matching, which is identity
-        // based and would discard a canonical row whose id drifted from the
-        // lookup's.
-        let (book, editions) = if server_resolved {
-            let book_id =
-                positive_id(book.get("id")).context("Resolved Chaptarr book has no id")?;
-            let editions = self.editions_for_book(book_id).await?;
-            (book, editions)
-        } else {
-            self.resolve_pocket(author_id, &item.book)
-                .await?
-                .ok_or_else(|| {
-                    UserFacingError(format!(
-                        "Chaptarr could not resolve this {} to a safe local book row. Try refreshing the author in Chaptarr.",
-                        format_name(self.format)
-                    ))
-                })?
-        };
-        let Some(chosen) = preferred_edition_index(&editions, self.format, &item.book) else {
-            warn!(
-                book_id = ?positive_id(book.get("id")),
-                offered = %edition_summary_for_log(&editions),
-                "No usable requested-format edition"
-            );
-            bail!(UserFacingError(format!(
-                "Chaptarr has no usable {} edition of {}, so nothing was monitored or searched. The book needs attention in Chaptarr.",
-                format_name(self.format),
-                item.book.title
-            )));
-        };
-        let book_id = positive_id(book.get("id")).context("Resolved Chaptarr book has no id")?;
-
-        self.enable_author_format(author_id).await?;
-        self.select_edition(&book, &editions, chosen).await?;
-        // Book-level monitoring only persists through this dedicated endpoint;
-        // the full-book PUT above silently ignores monitored flags.
-        self.send_json(
-            Method::PUT,
-            "/book/monitor",
-            &json!({"bookIds": [book_id], "monitored": true}),
-        )
-        .await?;
-        self.verify_request_ready(book_id, &item, &editions[chosen], server_resolved)
-            .await?;
-        let acknowledgement = match self
-            .send_json(
-                Method::POST,
-                "/command",
-                &json!({"name": "BookSearch", "bookIds": [book_id]}),
-            )
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                warn!(book_id, %error, "Chaptarr did not confirm BookSearch");
-                bail!(UserFacingError(format!(
-                    "Chaptarr kept the {} request settings but did not confirm that its search started. Request {} again to safely retry the search.",
-                    format_name(self.format),
-                    item.book.title
-                )));
-            }
-        };
-        if !valid_book_search_acknowledgement(&acknowledgement) {
-            warn!(
-                book_id,
-                ?acknowledgement,
-                "Chaptarr returned an invalid BookSearch acknowledgement"
-            );
-            bail!(UserFacingError(format!(
-                "Chaptarr kept the {} request settings but did not confirm that its search started. Request {} again to safely retry the search.",
-                format_name(self.format),
-                item.book.title
-            )));
-        }
-        self.record_search_acknowledgement(book_id).await;
-        Ok(())
+        self.request_with_receipt(media).await.map(|_| ())
     }
 
     fn success_message(
@@ -4228,4 +3989,257 @@ pub fn ratatoskr_identity(media: &dyn MediaItem) -> Option<serde_json::Value> {
         "provider_edition_id": item.book.foreign_edition_id,
         "local_book_id": item.existing_book_id,
     }))
+}
+
+impl Chaptarr {
+    /// Execute the existing request and return its acknowledged receipt.
+    pub async fn request_with_receipt(
+        &self,
+        media: Box<dyn MediaItem>,
+    ) -> Result<serde_json::Value> {
+        let item = *media
+            .into_any()
+            .downcast::<ChaptarrItem>()
+            .map_err(|_| anyhow::anyhow!("Invalid media type for Chaptarr"))?;
+        validate_item(&item)?;
+
+        let author_key = format!("{}:{}", self.base_url, item.book.author.foreign_author_id);
+        let work_lock = {
+            let mut in_flight = mutation_locks().lock().await;
+            in_flight.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(lock) = in_flight.get(&author_key).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                in_flight.insert(author_key, Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let _request_guard = work_lock.lock().await;
+
+        // Re-read inside the per-work lock. Two simultaneous Discord clicks for
+        // the same work+format cannot both pass this idempotency boundary. The
+        // state check spans every matching local row, so an available or
+        // in-flight duplicate pocket also stops a second request.
+        let located = self.locate_existing(&item).await?;
+        let mut author = located.author;
+        let mut book = located.book;
+        let mut server_resolved = located.server_associated;
+        if server_resolved && let Some(row) = &book {
+            let state = self.request_state_for_row(row).await?;
+            self.refuse_unless_missing(state, &item.book.title)?;
+        }
+        let state = self.request_state_across(&located.rows, &item).await?;
+        self.refuse_unless_missing(state, &item.book.title)?;
+
+        let mut author_added = false;
+        // The `POST /book` 201 echo is the canonical row the server created
+        // or deduped to. It is the only reliable link to the local row when
+        // the hosted metadata service maps the lookup's work id to a
+        // different canonical id at import (observed live on 0.9.936: lookup
+        // gr:4836639 became local gr:100243626 with no shared sidecar), so
+        // the echoed id is captured on every add path.
+        let mut echoed_book_id = None;
+        if author.is_none() {
+            match self
+                .add_book(&item.book.title, &self.new_author_body(&item))
+                .await?
+            {
+                AddOutcome::Added(response) => {
+                    echoed_book_id = positive_id(response.get("id"));
+                    if let Some(author_id) = positive_id(response.get("authorId"))
+                        .or_else(|| positive_id(response.pointer("/author/id")))
+                    {
+                        author = Some(self.get(&format!("/author/{author_id}"), &[]).await?);
+                    } else {
+                        // Some Chaptarr builds acknowledge the add without
+                        // echoing the local author ID. Re-resolve the stable
+                        // external identity instead of treating a response
+                        // shape as authoritative.
+                        author = self.find_author(&item).await?;
+                    }
+                }
+                AddOutcome::UnresolvedConflict => {
+                    // The conflicted add still imported the catalog; pick the
+                    // author back up and resolve the rows by identity.
+                    author = self.find_author(&item).await?;
+                }
+            }
+            author_added = true;
+        }
+
+        let mut author_id = author
+            .as_ref()
+            .and_then(|a| positive_id(a.get("id")))
+            .context("Chaptarr could not resolve the requested author")?;
+        // A brand-new author's monitor flags are rewritten once by the scan
+        // handler while addOptions is still set, and a retry can land while
+        // that original import is still running - so no write ever precedes
+        // the latch. A long-settled author passes on the first look.
+        self.wait_for_catalog_settle(author_id, &item.book.author.author_name)
+            .await?;
+        if !author_added {
+            let refreshed = self.locate_existing(&item).await?;
+            if let Some(refreshed_author) = refreshed.author {
+                author_id = positive_id(refreshed_author.get("id"))
+                    .context("Chaptarr could not re-resolve the requested author")?;
+                author = Some(refreshed_author);
+            }
+            book = refreshed.book;
+            server_resolved = refreshed.server_associated;
+            if server_resolved && let Some(row) = &book {
+                let state = self.request_state_for_row(row).await?;
+                self.refuse_unless_missing(state, &item.book.title)?;
+            }
+            let state = self.request_state_across(&refreshed.rows, &item).await?;
+            self.refuse_unless_missing(state, &item.book.title)?;
+            if book.is_none() {
+                let local_author = author
+                    .as_ref()
+                    .context("Chaptarr could not resolve the requested author")?;
+                let body = self.existing_author_book_body(&item, local_author)?;
+                if let AddOutcome::Added(response) = self.add_book(&item.book.title, &body).await? {
+                    echoed_book_id = positive_id(response.get("id"));
+                }
+                // Adding one work can queue metadata commands of its own;
+                // wait until they are quiet before monitoring anything.
+                self.wait_for_catalog_settle(author_id, &item.book.author.author_name)
+                    .await?;
+            }
+        }
+        if book.is_none()
+            && let Some(echoed_id) = echoed_book_id
+        {
+            match self.get_book(echoed_id).await {
+                Ok(row) if local_row_matches_format(&row, self.format) => {
+                    if !local_row_matches_item(&row, self.format, &item.book) {
+                        // The identity-drift hazard, observed rather than
+                        // fatal here: the server resolved the work itself.
+                        warn!(
+                            echoed_id,
+                            lookup_id = %item.book.foreign_book_id,
+                            local_id = %string_at(&row, "foreignBookId"),
+                            "Chaptarr normalized the requested work to a different canonical identity"
+                        );
+                    }
+                    // `POST /book` dedupes repeat adds to the canonical row,
+                    // so an id-drifted re-request lands here with the
+                    // original row: apply the same already-requested gate as
+                    // the pre-add check.
+                    let state = self.request_state_for_row(&row).await?;
+                    self.refuse_unless_missing(state, &item.book.title)?;
+                    book = Some(row);
+                    server_resolved = true;
+                }
+                Ok(_) => {
+                    warn!(
+                        echoed_id,
+                        "Chaptarr's add echo resolved to a different format; falling back to identity matching"
+                    );
+                }
+                Err(error) => {
+                    warn!(echoed_id, %error, "Could not re-read the added Chaptarr book row");
+                }
+            }
+        }
+        if book.is_none() {
+            book = self.poll_target(author_id, &item.book).await?;
+        }
+        let book = book.ok_or_else(|| {
+            UserFacingError(format!(
+                "Chaptarr could not resolve this {} to a safe local book row. Try refreshing the author in Chaptarr.",
+                format_name(self.format)
+            ))
+        })?;
+        if !server_resolved && !local_row_matches_item(&book, self.format, &item.book) {
+            bail!(UserFacingError(
+                "Chaptarr resolved a different work, so nothing was monitored or searched.".into()
+            ));
+        }
+
+        // Re-resolve edition-aware: duplicate import pockets are deduped by
+        // which row carries usable requested-format editions, and the edition
+        // to monitor is chosen from `/edition` data (`/book` responses never
+        // carry an editions key and must never be trusted for this). A
+        // server-resolved row skips pocket re-matching, which is identity
+        // based and would discard a canonical row whose id drifted from the
+        // lookup's.
+        let (book, editions) = if server_resolved {
+            let book_id =
+                positive_id(book.get("id")).context("Resolved Chaptarr book has no id")?;
+            let editions = self.editions_for_book(book_id).await?;
+            (book, editions)
+        } else {
+            self.resolve_pocket(author_id, &item.book)
+                .await?
+                .ok_or_else(|| {
+                    UserFacingError(format!(
+                        "Chaptarr could not resolve this {} to a safe local book row. Try refreshing the author in Chaptarr.",
+                        format_name(self.format)
+                    ))
+                })?
+        };
+        let Some(chosen) = preferred_edition_index(&editions, self.format, &item.book) else {
+            warn!(
+                book_id = ?positive_id(book.get("id")),
+                offered = %edition_summary_for_log(&editions),
+                "No usable requested-format edition"
+            );
+            bail!(UserFacingError(format!(
+                "Chaptarr has no usable {} edition of {}, so nothing was monitored or searched. The book needs attention in Chaptarr.",
+                format_name(self.format),
+                item.book.title
+            )));
+        };
+        let book_id = positive_id(book.get("id")).context("Resolved Chaptarr book has no id")?;
+
+        self.enable_author_format(author_id).await?;
+        self.select_edition(&book, &editions, chosen).await?;
+        // Book-level monitoring only persists through this dedicated endpoint;
+        // the full-book PUT above silently ignores monitored flags.
+        self.send_json(
+            Method::PUT,
+            "/book/monitor",
+            &json!({"bookIds": [book_id], "monitored": true}),
+        )
+        .await?;
+        self.verify_request_ready(book_id, &item, &editions[chosen], server_resolved)
+            .await?;
+        let acknowledgement = match self
+            .send_json(
+                Method::POST,
+                "/command",
+                &json!({"name": "BookSearch", "bookIds": [book_id]}),
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                warn!(book_id, %error, "Chaptarr did not confirm BookSearch");
+                bail!(UserFacingError(format!(
+                    "Chaptarr kept the {} request settings but did not confirm that its search started. Request {} again to safely retry the search.",
+                    format_name(self.format),
+                    item.book.title
+                )));
+            }
+        };
+        if !valid_book_search_acknowledgement(&acknowledgement) {
+            warn!(
+                book_id,
+                ?acknowledgement,
+                "Chaptarr returned an invalid BookSearch acknowledgement"
+            );
+            bail!(UserFacingError(format!(
+                "Chaptarr kept the {} request settings but did not confirm that its search started. Request {} again to safely retry the search.",
+                format_name(self.format),
+                item.book.title
+            )));
+        }
+        self.record_search_acknowledgement(book_id).await;
+        Ok(serde_json::json!({
+            "local_book_id": book_id,
+            "command_id": acknowledgement["id"],
+        }))
+    }
+
 }
