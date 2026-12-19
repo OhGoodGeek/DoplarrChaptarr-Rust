@@ -4243,3 +4243,8 @@ impl Chaptarr {
     }
 
 }
+
+/// Expose existing title matching for Ratatoskr.
+pub fn ratatoskr_title_match(candidate: &str, requested: &str) -> u8 {
+    selection::title_match_tier(candidate, requested)
+}

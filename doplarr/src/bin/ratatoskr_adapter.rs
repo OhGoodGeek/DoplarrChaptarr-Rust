@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use doplarr::config::{BackendConfig, ChaptarrFormat};
 use doplarr::providers::{
-    ratatoskr_identity, MediaBackend, RatatoskrChaptarr,
+    ratatoskr_identity, ratatoskr_title_match, MediaBackend, RatatoskrChaptarr,
 };
 
 #[tokio::main]
@@ -88,7 +88,15 @@ async fn main() -> Result<()> {
     }
 
     let results: Vec<_> = items.iter()
-        .filter_map(|item| ratatoskr_identity(&**item))
+        .filter_map(|item| {
+            let mut identity = ratatoskr_identity(&**item)?;
+            let tier = ratatoskr_title_match(
+                identity["title"].as_str()?,
+                &args[2],
+            );
+            identity["title_match_tier"] = serde_json::json!(tier);
+            Some(identity)
+        })
         .collect();
 
     println!("{}", serde_json::json!({

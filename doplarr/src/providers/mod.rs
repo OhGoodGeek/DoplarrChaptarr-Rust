@@ -263,3 +263,5 @@ pub use chaptarr::{
     ratatoskr_identity,
     Chaptarr as RatatoskrChaptarr,
 };
+
+pub use chaptarr::ratatoskr_title_match;
