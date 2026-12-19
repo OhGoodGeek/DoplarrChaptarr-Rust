@@ -3988,6 +3988,11 @@ pub fn ratatoskr_identity(media: &dyn MediaItem) -> Option<serde_json::Value> {
         "provider_book_id": item.book.foreign_book_id,
         "provider_edition_id": item.book.foreign_edition_id,
         "local_book_id": item.existing_book_id,
+        "display_title": item.to_dropdown().title,
+        "release_year": item.to_dropdown().description,
+        "overview": truncate_for_embed(&strip_html(&item.book.overview)),
+        "cover_url": item.cover,
+
     }))
 }
 
