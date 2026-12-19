@@ -8,8 +8,14 @@ use doplarr::providers::{
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    if args.len() != 3 {
-        bail!("Usage: ratatoskr_adapter FORMAT SEARCH_TERM");
+    let requesting = args.len() == 7 && args[3] == "request";
+
+    if args.len() != 3 && !requesting {
+        bail!("Invalid adapter arguments");
+    }
+
+    if requesting && args[4..7].iter().any(|v| v.trim().is_empty()) {
+        bail!("Missing selected identity");
     }
 
     let format = match args[1].as_str() {
@@ -42,6 +48,42 @@ async fn main() -> Result<()> {
     let items = backend.search(&args[2])
         .await
         .map_err(|_| anyhow::anyhow!("Backend search failed"))?;
+
+    if requesting {
+        let mut matches = items.into_iter().filter(|item| {
+            ratatoskr_identity(&**item).is_some_and(|id| {
+                id["provider_author_id"].as_str() == Some(args[4].as_str())
+                    && id["provider_book_id"].as_str() == Some(args[5].as_str())
+                    && id["provider_edition_id"].as_str() == Some(args[6].as_str())
+            })
+        });
+
+        let item = matches.next()
+            .ok_or_else(|| anyhow::anyhow!("Selected identity unavailable"))?;
+
+        if matches.next().is_some() {
+            bail!("Selected identity ambiguous");
+        }
+
+        let requester_id: u64 = std::env::var("RATATOSKR_REQUESTER_ID")?.parse()?;
+
+        if requester_id == 0 {
+            bail!("Invalid requester");
+        }
+
+        let details = backend.additional_details(&*item).await
+            .map_err(|_| anyhow::anyhow!("Request preparation refused"))?;
+
+        backend.request(details, item, requester_id).await
+            .map_err(|_| anyhow::anyhow!("Request not confirmed"))?;
+
+        println!("{}", serde_json::json!({
+            "scope": args[1],
+            "state": "submitted",
+        }));
+
+        return Ok(());
+    }
 
     let results: Vec<_> = items.iter()
         .filter_map(|item| ratatoskr_identity(&**item))
