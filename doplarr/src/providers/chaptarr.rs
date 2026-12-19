@@ -4215,3 +4215,17 @@ mod tests {
         );
     }
 }
+
+/// Expose the original search identity to Ratatoskr.
+pub fn ratatoskr_identity(media: &dyn MediaItem) -> Option<serde_json::Value> {
+    let item = media.as_any().downcast_ref::<ChaptarrItem>()?;
+
+    Some(serde_json::json!({
+        "title": item.book.title,
+        "author": item.book.author.author_name,
+        "provider_author_id": item.book.author.foreign_author_id,
+        "provider_book_id": item.book.foreign_book_id,
+        "provider_edition_id": item.book.foreign_edition_id,
+        "local_book_id": item.existing_book_id,
+    }))
+}

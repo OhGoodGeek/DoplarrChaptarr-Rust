@@ -258,3 +258,8 @@ mod tests {
         assert!(d.selected_option().is_none());
     }
 }
+
+pub use chaptarr::{
+    ratatoskr_identity,
+    Chaptarr as RatatoskrChaptarr,
+};
