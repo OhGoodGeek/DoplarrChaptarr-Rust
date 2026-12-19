@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use doplarr::providers::UserFacingError;
 use doplarr::config::{BackendConfig, ChaptarrFormat};
 use doplarr::providers::{
     ratatoskr_identity, ratatoskr_title_match, MediaBackend, RatatoskrChaptarr,
@@ -8,7 +9,7 @@ use doplarr::providers::{
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    let requesting = args.len() == 7 && args[3] == "request";
+    let requesting = args.len() == 7 && matches!(args[3].as_str(), "request" | "check");
 
     if args.len() != 3 && !requesting {
         bail!("Invalid adapter arguments");
@@ -74,8 +75,27 @@ async fn main() -> Result<()> {
         backend.additional_details(&*item).await
             .map_err(|_| anyhow::anyhow!("Request preparation refused"))?;
 
+        if args[3] == "check" {
+            println!("Preparation checks passed");
+            return Ok(());
+        }
+
         let receipt = backend.request_with_receipt(item).await
-            .map_err(|_| anyhow::anyhow!("Request not confirmed"))?;
+            .map_err(|error| {
+                let reason = match error.downcast_ref::<UserFacingError>() {
+                    Some(user) if user.0.contains("safe local book row") =>
+                        "Local book resolution refused",
+                    Some(user) if user.0.contains("resolved a different work") =>
+                        "Work identity mismatch",
+                    Some(user) if user.0.contains("no usable") =>
+                        "No usable edition",
+                    Some(user) if user.0.contains("did not confirm") =>
+                        "Search acknowledgement missing",
+                    Some(_) => "Doplarr user-facing refusal",
+                    None => "Doplarr internal fulfillment failure",
+                };
+                anyhow::anyhow!("{reason}")
+            })?;
 
         println!("{}", serde_json::json!({
             "scope": args[1],
