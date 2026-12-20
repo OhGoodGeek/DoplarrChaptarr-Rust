@@ -29,12 +29,12 @@ async fn main() -> Result<()> {
         url: std::env::var("CHAPTARR_URL")?,
         api_key: std::env::var("CHAPTARR_API_KEY")?,
         format,
-        ebook_rootfolder: None,
-        audiobook_rootfolder: None,
-        ebook_quality_profile: None,
-        audiobook_quality_profile: None,
-        ebook_metadata_profile: None,
-        audiobook_metadata_profile: None,
+        ebook_rootfolder: std::env::var("CHAPTARR_EBOOK_ROOTFOLDER").ok(),
+        audiobook_rootfolder: std::env::var("CHAPTARR_AUDIOBOOK_ROOTFOLDER").ok(),
+        ebook_quality_profile: std::env::var("CHAPTARR_EBOOK_QUALITY_PROFILE").ok(),
+        audiobook_quality_profile: std::env::var("CHAPTARR_AUDIOBOOK_QUALITY_PROFILE").ok(),
+        ebook_metadata_profile: std::env::var("CHAPTARR_EBOOK_METADATA_PROFILE").ok(),
+        audiobook_metadata_profile: std::env::var("CHAPTARR_AUDIOBOOK_METADATA_PROFILE").ok(),
         openlibrary_covers: Some(false),
     };
 
