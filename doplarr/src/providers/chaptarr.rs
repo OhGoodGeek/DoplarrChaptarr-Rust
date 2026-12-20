@@ -4006,6 +4006,7 @@ impl Chaptarr {
             .into_any()
             .downcast::<ChaptarrItem>()
             .map_err(|_| anyhow::anyhow!("Invalid media type for Chaptarr"))?;
+        eprintln!("Ratatoskr stage: Validate selected item");
         validate_item(&item)?;
 
         let author_key = format!("{}:{}", self.base_url, item.book.author.foreign_author_id);
@@ -4026,6 +4027,7 @@ impl Chaptarr {
         // the same work+format cannot both pass this idempotency boundary. The
         // state check spans every matching local row, so an available or
         // in-flight duplicate pocket also stops a second request.
+        eprintln!("Ratatoskr stage: Resolve existing book");
         let located = self.locate_existing(&item).await?;
         let mut author = located.author;
         let mut book = located.book;
@@ -4198,7 +4200,9 @@ impl Chaptarr {
         };
         let book_id = positive_id(book.get("id")).context("Resolved Chaptarr book has no id")?;
 
+        eprintln!("Ratatoskr stage: Enable author format");
         self.enable_author_format(author_id).await?;
+        eprintln!("Ratatoskr stage: Select edition");
         self.select_edition(&book, &editions, chosen).await?;
         // Book-level monitoring only persists through this dedicated endpoint;
         // the full-book PUT above silently ignores monitored flags.
@@ -4208,6 +4212,7 @@ impl Chaptarr {
             &json!({"bookIds": [book_id], "monitored": true}),
         )
         .await?;
+        eprintln!("Ratatoskr stage: Verify monitored book");
         self.verify_request_ready(book_id, &item, &editions[chosen], server_resolved)
             .await?;
         let acknowledgement = match self
