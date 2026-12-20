@@ -820,8 +820,8 @@ impl Chaptarr {
         let endpoint = format!("/author/{author_id}");
         let mut author: Value = self.get(&endpoint, &[]).await?;
         let flag = match self.format {
-            ChaptarrFormat::Ebook => "ebookMonitorFuture",
-            ChaptarrFormat::Audiobook => "audiobookMonitorFuture",
+            ChaptarrFormat::Ebook => "ebookMonitored",
+            ChaptarrFormat::Audiobook => "audiobookMonitored",
         };
         let (quality_key, metadata_key, root_key) = format_setting_keys(self.format);
         let s = &self.settings;
@@ -853,9 +853,21 @@ impl Chaptarr {
         if missing_root {
             object.insert(root_key.into(), json!(root));
         }
-        object.insert(flag.into(), Value::Bool(true));
-        object.insert("monitored".into(), Value::Bool(true));
-        self.send_json(Method::PUT, &endpoint, &author).await?;
+        if missing_quality || missing_metadata || missing_root {
+            self.send_json(Method::PUT, &endpoint, &author).await?;
+        }
+
+        let monitoring_endpoint = format!(
+            "/author/{author_id}/monitor/{}",
+            format_name(self.format)
+        );
+
+        self.send_json(
+            Method::PUT,
+            &monitoring_endpoint,
+            &json!({"monitored": true}),
+        )
+        .await?;
         let verified: Value = self.get(&endpoint, &[]).await?;
         if verified.get(flag).and_then(Value::as_bool) != Some(true) {
             bail!(UserFacingError(format!(
@@ -1771,6 +1783,10 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": true,
+            "ebookMonitored": true,
+            "audiobookMonitored": false,
+            "ebookMonitored": true,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks"
@@ -1781,6 +1797,8 @@ mod tests {
         let mut author = ebook_only_author();
         let object = author.as_object_mut().unwrap();
         object.insert("audiobookMonitorFuture".into(), json!(true));
+        object.insert("audiobookMonitored".into(), json!(true));
+        object.insert("audiobookMonitored".into(), json!(true));
         object.insert("audiobookQualityProfileId".into(), json!(12));
         object.insert("audiobookMetadataProfileId".into(), json!(22));
         object.insert(
@@ -1798,6 +1816,7 @@ mod tests {
         // empties its searches, so the gate write must carry the settings.
         let responses = vec![
             ebook_only_author().to_string(),
+            "{}".to_string(),
             "{}".to_string(),
             author_with_both_formats().to_string(),
         ];
@@ -1821,6 +1840,7 @@ mod tests {
             vec![
                 "GET /api/v1/author/7001 HTTP/1.1",
                 "PUT /api/v1/author/7001 HTTP/1.1",
+                "PUT /api/v1/author/7001/monitor/audiobook HTTP/1.1",
                 "GET /api/v1/author/7001 HTTP/1.1",
             ]
         );
@@ -1831,7 +1851,8 @@ mod tests {
             put.contains("\"audiobookRootFolderPath\":\"/library/audiobooks\""),
             "{put}"
         );
-        assert!(put.contains("\"audiobookMonitorFuture\":true"), "{put}");
+        assert!(recorded[2].contains("\"monitored\":true"));
+        assert!(!put.contains("\"audiobookMonitored\":true"), "{put}");
         // PUT /author/{id} copies both root paths unconditionally
         // (Author.cs:329-330), so the write stays a full round-trip: the
         // ebook side the first request configured must survive intact.
@@ -1856,6 +1877,7 @@ mod tests {
         let responses = vec![
             ebook_only_author().to_string(),
             "{}".to_string(),
+            "{}".to_string(),
             half_written.to_string(),
         ];
         let (base_url, _requests, server) = mock_api(responses).await;
@@ -1873,6 +1895,110 @@ mod tests {
             .await
             .expect("mock server should finish")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_author_monitoring_regression() {
+        for (format, flag, future, media) in [
+            (ChaptarrFormat::Ebook,
+             "ebookMonitored",
+             "ebookMonitorFuture", "ebook"),
+            (ChaptarrFormat::Audiobook,
+             "audiobookMonitored",
+             "audiobookMonitorFuture", "audiobook"),
+        ] {
+            for (enabled, future_enabled, persists) in [
+                (false, false, true),
+                (false, true, true),
+                (true, false, true),
+                (true, true, true),
+                (false, false, false),
+                (false, true, false),
+            ] {
+                let mut before = json!({
+                    "id": 7001,
+                    "monitored": true,
+                    "ebookMonitored": true,
+                    "audiobookMonitored": true,
+                    "ebookMonitorFuture": false,
+                    "audiobookMonitorFuture": false,
+                    "ebookMonitorNewItems": "none",
+                    "audiobookMonitorNewItems": "none",
+                    "ebookQualityProfileId": 11,
+                    "ebookMetadataProfileId": 21,
+                    "ebookRootFolderPath": "/library/ebooks",
+                    "audiobookQualityProfileId": 12,
+                    "audiobookMetadataProfileId": 22,
+                    "audiobookRootFolderPath": "/library/audiobooks"
+                });
+
+                before[flag] = json!(enabled);
+                before[future] = json!(future_enabled);
+
+                let policy = format!("{media}MonitorNewItems");
+                before[policy.as_str()] = json!(
+                    if future_enabled { "new" } else { "none" }
+                );
+
+                let mut after = before.clone();
+                after[flag] = json!(persists);
+
+                let responses = if enabled {
+                    vec![before.to_string()]
+                } else {
+                    vec![
+                        before.to_string(),
+                        String::new(),
+                        after.to_string(),
+                    ]
+                };
+
+                let (url, requests, server) =
+                    mock_api(responses).await;
+
+                let mut provider = backend(format);
+                provider.base_url = url;
+
+                let result =
+                    provider.enable_author_format(7001).await;
+
+                assert_eq!(
+                    result.is_ok(), persists,
+                    "{media}: enabled={enabled}, \
+                     future={future_enabled}"
+                );
+
+                tokio::time::timeout(
+                    Duration::from_secs(5), server
+                ).await.unwrap().unwrap();
+
+                let recorded = requests.lock().await;
+
+                assert_eq!(
+                    recorded.len(),
+                    if enabled { 1 } else { 3 }
+                );
+
+                if !enabled {
+                    assert_eq!(
+                        request_line(&recorded[1]),
+                        format!(
+                            "PUT /api/v1/author/7001/monitor/{media} HTTP/1.1"
+                        )
+                    );
+
+                    let body: Value = serde_json::from_str(
+                        recorded[1]
+                            .split_once("\r\n\r\n")
+                            .unwrap().1
+                    ).unwrap();
+
+                    assert_eq!(
+                        body, json!({"monitored": true})
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1904,6 +2030,8 @@ mod tests {
         let mut verified = admin_chosen.clone();
         let object = verified.as_object_mut().unwrap();
         object.insert("audiobookMonitorFuture".into(), json!(true));
+        object.insert("audiobookMonitored".into(), json!(true));
+        object.insert("audiobookMonitored".into(), json!(true));
         object.insert("audiobookMetadataProfileId".into(), json!(22));
         object.insert(
             "audiobookRootFolderPath".into(),
@@ -1911,6 +2039,7 @@ mod tests {
         );
         let responses = vec![
             admin_chosen.to_string(),
+            "{}".to_string(),
             "{}".to_string(),
             verified.to_string(),
         ];
@@ -2004,6 +2133,7 @@ mod tests {
             // The author gate write is the only chance to configure the
             // format before the search.
             ebook_only_author().to_string(),
+            "{}".to_string(),
             "{}".to_string(),
             author_with_both_formats().to_string(),
             "{}".to_string(),
@@ -2240,7 +2370,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": false,
+            "ebookMonitored": false,
             "audiobookMonitorFuture": true,
+            "audiobookMonitored": true,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -2399,7 +2531,9 @@ mod tests {
             "foreignAuthorId": "gr:author-2001",
             "monitored": true,
             "ebookMonitorFuture": true,
+            "ebookMonitored": true,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -2540,7 +2674,9 @@ mod tests {
             "foreignAuthorId": "hc:author-9001",
             "monitored": true,
             "ebookMonitorFuture": true,
+            "ebookMonitored": true,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -2721,7 +2857,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": false,
+            "ebookMonitored": false,
             "audiobookMonitorFuture": true,
+            "audiobookMonitored": true,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -2791,7 +2929,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": false,
+            "ebookMonitored": false,
             "audiobookMonitorFuture": true,
+            "audiobookMonitored": true,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -2857,7 +2997,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": true,
+            "ebookMonitored": true,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -3137,7 +3279,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": false,
+            "ebookMonitored": false,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -3151,7 +3295,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": true,
+            "ebookMonitored": true,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -3278,7 +3424,7 @@ mod tests {
                 "GET /api/v1/command HTTP/1.1",
                 "GET /api/v1/edition?bookId=4101 HTTP/1.1",
                 "GET /api/v1/author/7001 HTTP/1.1",
-                "PUT /api/v1/author/7001 HTTP/1.1",
+                "PUT /api/v1/author/7001/monitor/ebook HTTP/1.1",
                 "GET /api/v1/author/7001 HTTP/1.1",
                 "PUT /api/v1/book/4101 HTTP/1.1",
                 "PUT /api/v1/book/monitor HTTP/1.1",
@@ -3328,7 +3474,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": true,
+            "ebookMonitored": true,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -3393,7 +3541,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": false,
+            "ebookMonitored": false,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -3407,7 +3557,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": true,
+            "ebookMonitored": true,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -3521,7 +3673,7 @@ mod tests {
                 "GET /api/v1/book?authorId=7001 HTTP/1.1",
                 "GET /api/v1/edition?bookId=4101 HTTP/1.1",
                 "GET /api/v1/author/7001 HTTP/1.1",
-                "PUT /api/v1/author/7001 HTTP/1.1",
+                "PUT /api/v1/author/7001/monitor/ebook HTTP/1.1",
                 "GET /api/v1/author/7001 HTTP/1.1",
                 "PUT /api/v1/book/4101 HTTP/1.1",
                 "PUT /api/v1/book/monitor HTTP/1.1",
@@ -3546,7 +3698,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": true,
+            "ebookMonitored": true,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -3635,7 +3789,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": true,
+            "ebookMonitored": true,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -3813,7 +3969,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": false,
+            "ebookMonitored": false,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
@@ -3827,7 +3985,9 @@ mod tests {
             "foreignAuthorId": "hc:author-1001",
             "monitored": true,
             "ebookMonitorFuture": true,
+            "ebookMonitored": true,
             "audiobookMonitorFuture": false,
+            "audiobookMonitored": false,
             "ebookQualityProfileId": 11,
             "ebookMetadataProfileId": 21,
             "ebookRootFolderPath": "/library/ebooks",
